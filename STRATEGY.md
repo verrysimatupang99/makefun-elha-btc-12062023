@@ -1,131 +1,178 @@
-# BTC Ledger strategy: convex opening rotation
+# BTC Ledger v3 strategy: rare-conviction momentum pyramiding
 
-`main.ts` is a self-contained Node 22 line-protocol bot. It consumes one candle
-object, emits exactly one valid decision object, and exits at EOF. All candle
-quantities are parsed as decimal integer strings with `BigInt`; signal
-comparisons are integer parts-per-million arithmetic. The program has no
+`main.ts` is the entire runtime entry: a deterministic Node 22 line-protocol
+program. It reads one candle object, writes exactly one valid decision object,
+and exits at EOF. Prices, quantities, cash, fees, and equity are mirrored with
+`BigInt` integer arithmetic; no float ever determines an order. The bot has no
 network, file, environment, random, or external-data dependency.
 
-## Trading thesis
+## Thesis
 
-The rank key is not expected trading PnL. It is final BTC multiplied by one
-minus the worst equity drawdown, and only the top few entries are paid. That
-makes the problem asymmetric:
+The contest is not scored like an ordinary trading account. The rank key is
+final BTC multiplied by one minus the worst drawdown, only the first three
+places are paid, and every filled order pays 0.3%. A strategy that trades often
+therefore starts with a large negative edge, while a strategy that never takes
+risk cannot reach the upper tail needed to win a several-thousand-entry field.
 
-1. **Fees dominate active trading.** Every completed round trip costs about
-   0.6%. The bundled aggressive momentum baseline makes hundreds of fills and
-   loses roughly a quarter of its equity to fees and noise.
-2. **A three-day window is too short for slow regime estimates.** Waiting for
-   multi-day moving averages means the move being measured is often already
-   over.
-3. **The useful prize-seeking asset is convexity, not a slightly better
-   median.** In rolling historical falsification windows, the largest scores
-   came from being fully exposed early to the asset that became the window's
-   trend leader. Adding frequent rotation, profit-taking, dip-buying, or broad
-   re-entry rules generally raised trade count and lowered the upper tail.
+The design consequence is sparse convexity:
 
-The bot therefore behaves like a sparse conviction allocator rather than a
-market-making or candle-prediction system.
+1. stay in BTC while the market provides no fee-covering impulse;
+2. when a rare impulse appears, take a substantial but not yet full position;
+3. add only after both the signal and the position confirm;
+4. protect the score multiplier with a wide trailing reversal exit and a wider
+   catastrophe stop;
+5. otherwise leave the position to the end-of-run liquidation rather than pay
+   for noise-driven rotation.
 
-## Decision rules
+This is deliberately not a high-frequency predictor. It is a regime allocator
+built around the observation that, in the development research sample, RAY and
+the other alt/BTC series occasionally enter short convex continuation regimes.
+Those regimes are rare, but they are exactly the outcomes that matter in a
+top-three payout structure.
 
-### Opening allocation
+## Exact decision rules
 
-- The first hour is a scouting period. At the fifth candle step the bot ranks
-  ETH, SOL, and RAY by their exact return since their first observed close in
-  the replay.
-- It buys the current leader with **100% of holdings** at that asset's next
-  open.
-- The selection intentionally uses only information already visible for the
-  line being answered. It never uses a future candle or a same-step candle
-  that has not yet arrived.
-- Only one real position is taken. There is no martingale averaging and no
-  overlapping pending order.
+### Features
 
-The 100% allocation is deliberate. Validation with 90%, 80%, and 60% sizes
-improved the mean slightly in quiet windows but gave up the upper-tail scores
-that matter in a top-three payout field. Because the bot does not re-enter
-after the core position, a full first allocation also avoids the dust-related
-`insufficient_btc` failure mode that affected the initial checkpoint.
+For each asset the bot maintains only causally available closes. On a line it
+computes integer parts-per-million returns:
 
-### Drawdown control
+- `fast`: return over the last 8 closes (two hours);
+- `medium`: return over the last 24 closes (six hours), or zero before enough
+  history exists;
+- `start`: return since that asset's first observed close in the replay.
 
-The position is normally held into the end-of-run liquidation. Two rare,
-intentionally wide overrides exist:
+The momentum score is `0.45 fast + 0.35 medium + 0.20 start`, evaluated in
+integer ppm. Because candles arrive in ETH, SOL, RAY order, the bot never uses
+a same-step candle before that candle has actually arrived.
 
-- a trailing reversal exit after the position has first gained at least 1.5%
-  and then retreats 6% from its post-entry close peak;
-- a catastrophe stop at an 8% loss for ETH/SOL or 10% for RAY.
+### Rare entry
 
-Tighter trailing stops, fast profit targets, and active rotation were tested
-and rejected: they converted ordinary 15-minute noise into extra 0.6% round
-trips without improving the prize-relevant upper tail. If an override sells,
-the bot stays flat rather than immediately paying another round-trip fee to
-re-enter a noisy market.
+While flat, the bot considers entries from observed step 4 through step 250.
+It selects the highest-scoring asset and enters only when that asset itself
+has:
+
+- score above **2.0%**;
+- since-start return above **0.4%**;
+- fast return above **0.3%**;
+- at least one asset above the very loose breadth floor.
+
+An ordinary qualifying impulse buys **60%** of total holdings. A particularly
+strong impulse, score at least **3.2%**, buys **80%**. The exact ledger mirror
+caps the emitted percent at what the BTC balance can actually fund; if even 20%
+is not fundable it holds instead of emitting a rejected order.
+
+A second, deliberately strict mean-reversion admission exists because the
+forward-return study found that very deep alt/BTC flushes sometimes rebound
+without first becoming momentum entries. If an asset is down at least **6.0%**
+over 64 closes, but its fast return has recovered to at least **0.3%** and its
+medium return is no worse than **-0.5%**, the bot buys **60%**. This branch is
+secondary: a valid momentum impulse always takes priority, and the same
+single-cycle, stop, and trailing rules apply.
+
+### Confirmation pyramid
+
+A position can be increased once, to at most two tranches. The add is 40% of
+total holdings and requires all of the following:
+
+- at least four steps since the previous tranche;
+- the entry signal still present;
+- score at least 2.0%;
+- position gain since weighted gross entry cost of at least 0.2%.
+
+This structure is the central v3 change. The first ticket is large enough to
+matter but small enough that a failed impulse does not decide the contest; the
+second ticket is bought only with market confirmation. The exact mirror tracks
+cash, asset quantity, weighted cost, tranche count, and pending-fill state.
+
+### Exit logic
+
+The normal preference is to hold into final liquidation. There are two active
+risk exits:
+
+- **trailing reversal:** after a position has gained at least 1.8% from its
+  weighted cost, sell everything if the close retreats 5.0% from the post-entry
+  peak;
+- **catastrophe stop:** sell everything at a 3.0% loss for ETH/SOL or a 4.5%
+  loss for RAY.
+
+After a real exit the bot does not re-enter. This avoids turning one failed
+regime read into a sequence of fee-paying whipsaws. The exit thresholds are
+intentionally wide: tighter versions improved median historical score but cut
+off too much of the upper tail that decides prizes.
 
 ### Eligibility insurance
 
-A trading entry must have at least one real fill. On a complete feed the
-opening order fills near step five, so the insurance branch should never be
-used. If candle gaps prevent every opening attempt, the bot makes a small 20%
-ETH round trip late in the window (with enough time remaining for both fills)
-solely to clear the eligibility bar.
+If no order has filled by late in the window, the bot makes one small 20% ETH
+round trip between observed steps 240 and 262 and closes it after two steps.
+This branch is not expected to be a profit source. It exists because an entry
+with no filled trade ranks below every trading entry.
 
-Orders are not placed while another order is pending. Missing candles are
-inferred from timestamp and line order; a failed opening attempt may be
-retried during the short opening window, but malformed input always receives
-`hold` and never breaks lockstep output.
+## Research evidence
 
-## Measured evidence
+The practice window is one favorable sample, not the design target. Research
+therefore also used a development-only 150-day aligned ETH/SOL/RAY/BTC extract
+outside the repository and replayed 148 overlapping cold-start 288-step windows
+with the exact integer ledger. The deliverable bot never reads those files.
 
-Current practice-window replay, verified through the official kit in Docker
-with two executions and byte-for-byte L1 reproduction:
+Important measurements from that falsification work:
 
-- score: **1,070,266,547,241 pBTC** (about 1.070266 BTC-equivalent)
-- final BTC: **1,089,997,344,719 pBTC**
-- worst drawdown: **18,101 millionths** = 1.8101%
-- real opening fills: **1** (ETH), plus end-of-run liquidation
-- rejected decisions: **0 of 864**
-- bot runtime: about 0.2 seconds per local process run, far below the 300
-  second budget
+- v2-style fixed early full commitment: mean about 0.967, median about 0.969,
+  97th percentile about 1.109;
+- the final v3 momentum-plus-strict-dip variant measured here: mean **0.9769**,
+  median **0.9883**, p10 **0.9158**, p90 **1.0211**, p97 **1.1133**, maximum
+  **1.2258**; 21 of 148 windows finished above 1.0 despite the strongly
+  alt-negative sample, 9 exceeded 1.05 and 5 exceeded 1.10;
+- the same v3 shape had median two real trades, median drawdown 3.37%, and zero
+  rejected decisions;
+- a pure random fixed-schedule tournament showed why practice-window DP/hill-
+  climb tapes are not useful evidence: even hundreds of fixed random schedules
+  usually could not exceed 1.0 in flat historical windows after fees, except in
+  naturally strong windows where causal momentum also participates;
+- unconditional opening scouts were tested. A 20% scout improved mean to about
+  0.990 but reduced the prize-relevant upper tail; a 40% scout was intermediate.
+  They were rejected because this entry is optimizing for top-three convexity,
+  not median comfort;
+- tight stops and weak-momentum exits likewise improved median score while
+  cutting the frequency of scores above 1.10, so they were rejected.
 
-Important comparisons on the same practice window:
+The strongest single caveat is regime dependence: most historical three-day
+windows in the research extract were bad for alt/BTC exposure. The bot therefore
+does not claim a positive median edge. It is intentionally a selective convex
+entry: flat or modestly negative in many windows, but positioned to retain the
+rare large continuation windows that decide the contest.
 
-- pure BTC hold: score 1.0 but no fill, so prize-ineligible;
-- prior farm v1 sparse rotator: about 1.0652 score with four fills;
-- 100% ETH buy-and-hold: about 1.0689;
-- the initial v2 checkpoint: about 1.0065 with eighteen fills and fee drag;
-- bundled naive momentum baseline: about 0.6209 after hundreds of fills.
+## Verified practice replay
 
-The practice window is unusually favorable because all three alt/BTC series
-rally late. It was therefore used as a sanity check, not as the sole design
-target. Research tooling also replayed 148 overlapping three-day windows from
-a longer aligned ETH/SOL/RAY/BTC history. Those windows showed why the design
-is intentionally sparse:
+The exact current `main.ts` was run through the official kit in Docker with two
+executions and L1 reproduction:
 
-- early-leader commitment at step four had the strongest upper tail of the
-  tested cold-start variants, with a 97th-percentile score around 1.11;
-- frequent thrust rotation, laggard rotation, and quick dip-buying had better
-  looking isolated trades but worse mean and usually worse tail after fees;
-- tight trailing exits reduced positive-tail frequency by turning noise into
-  whipsaws;
-- fixed RAY exposure had similar extreme upside but materially deeper typical
-  drawdown, so the bot does not hard-code RAY as the winner.
+- score **1,036,114,369,725 pBTC**;
+- final BTC **1,072,354,538,574 pBTC**;
+- worst drawdown **33,794 millionths** = 3.3794%;
+- **2** filled real trades (two RAY buy tranches), plus final liquidation;
+- **0 of 864** decisions rejected;
+- action log `71f2e5b3b90e2521904b1b83c999e58435ae094849f7d2b96593221256be4949`;
+- result reproduced byte for byte by the kit's L1 regrade;
+- direct Node 22 runtime about **0.23 seconds** for the practice replay, far
+  under the 300-second budget;
+- repeated direct runs produced byte-identical output and zero stderr bytes.
 
-This strategy is not presented as a positive-expectation median forecaster.
-It is deliberately prize-seeking: accept many flat or negative neutral
-windows in exchange for retaining the rare large trend windows that decide a
-top-three contest, while controlling the drawdown multiplier enough to keep
-those gains visible in the final rank key.
+For comparison on the same practice window: the bundled hold baseline scores
+1.0 but has no filled trade and is prize-ineligible, while the bundled naive
+momentum baseline scores about 0.6209 after hundreds of fills and very large
+fee drag. The prior farm v2 bot scored about 1.0703 on this unusually favorable
+practice window but had weaker rolling-window median behavior and only one
+undiversified all-in decision rule; v3 trades away a little practice-window
+score for a more defensible rare-entry, pyramided final-window design.
 
 ## Protocol and determinism notes
 
-- valid outputs are exactly `{"action":"hold"}`,
-  `{"action":"buy","pct":N}`, or `{"action":"sell","pct":N}`;
-- pct values are whole numbers in the required 20..100 range;
-- one output line is written for every input line, including malformed lines;
-- no diagnostics are written to stdout or stderr;
-- missing final newline, CRLF input, empty input, malformed input, and sparse
-  missing-candle feeds were exercised locally;
-- repeated identical input produced byte-identical output in direct Node 22
-  tests and in the kit's two-execution/L1 verification.
+- output is only `{"action":"hold"}`, `{"action":"buy","pct":N}`, or
+  `{"action":"sell","pct":N}` with integer `N` in 20..100;
+- malformed input is answered `hold`, preserving one-output-per-input lockstep;
+- decisions are functions only of prior input lines and deterministic integer
+  state;
+- missing candles make a pending order impossible only after timestamp/order
+  causality proves the fill candle did not exist;
+- the bot writes no diagnostics to stdout or stderr and exits at EOF.
