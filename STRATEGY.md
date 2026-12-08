@@ -1,263 +1,244 @@
-# BTC Ledger v4 strategy: breadth-conditioned convex pyramiding
+# BTC Ledger v5 strategy: hybrid momentum/catch-up convexity
 
-`main.ts` is the complete runtime entry. It is a deterministic Node 22
-line-protocol program: one candle object in, exactly one decision object out,
-then exit at EOF. It uses no network, files, environment variables, randomness,
+`main.ts` is the runtime entry. It is a deterministic Node 22 line-protocol
+program: one candle JSON object in, exactly one decision JSON object out, then
+exit at EOF. It uses no network, files, environment variables, randomness,
 external data, or diagnostics.
 
-The accounting layer is exact integer arithmetic. BTC cash, asset quantities,
-weighted entry cost, fills, fees, and affordable order percentages are `BigInt`
-values in the same integer units as the exchange harness. Signal features
-convert those exact closes to deterministic IEEE-754 numbers only for returns
-and ratios; no order quantity or fee is rounded through a float.
+The implementation is deliberately split into three small modules:
+
+- `src/features.ts` — causal per-asset candle history and regime features;
+- `src/ledger.ts` — an exact BigInt mirror of cash, quantities, pending orders,
+  fees, weighted cost and affordable percentages;
+- `src/strategy.ts` — the allocation policy.
+
+A series is updated only when that asset's own input line arrives. The bot never
+uses another asset's same-step close before that line has been seen.
 
 ## Objective-shaped design
 
-The rank key is not ordinary trading profit. It is
+The rank key is
 
 > final BTC × (1 − worst equity drawdown)
 
-with only the top three entries paid and a 0.3% fee on every fill. A fill-free
-entry is below every trading entry. This creates a narrow design space:
+with a 0.3% fee on every fill and only the top three entries paid. A fill-free
+entry ranks below every entry with a fill. This makes ordinary frequent trading
+unattractive: each round trip costs about 0.6% of traded notional, while doing
+nothing cannot win. The design goal is therefore **sparse convexity**:
 
-- frequent rotation is mathematically fatal because round-trip fees compound;
-- permanent full exposure has poor median score and large drawdown;
-- no exposure cannot win a several-thousand-entry field;
-- the useful shape is therefore **sparse convexity**: stay in BTC most of the
-  time, commit only to rare continuation regimes, pyramid after confirmation,
-  and protect the drawdown multiplier without paying for constant rotation.
+1. remain in BTC when the tape is mixed;
+2. enter only when either momentum is unusually strong or a broad move creates
+   a measurable cross-sectional catch-up opportunity;
+3. use discrete 30/40/60/80% commitments rather than continuous churn;
+4. pyramid only after the position is already working;
+5. protect the drawdown multiplier with asymmetric exits; and
+6. guarantee one small round trip only if no genuine signal ever appears.
 
-v4 deliberately differs from the prior version. v3 was a mostly solo-asset
-momentum pyramid. Rolling-window falsification showed that its best outcomes
-came when the whole alt/BTC complex moved together, not when one noisy series
-moved alone. v4 therefore makes **market breadth** a first-class gate and uses
-asymmetric sizing: a small ordinary scout, a large rare strong-regime ticket,
-and limited confirmation adds.
+v5 keeps the exact integer accounting and sparse pyramiding that validated in
+v4, but replaces the single relative-strength entry with a hybrid entry. This
+is aimed specifically at tournament value, not median comfort: the accepted
+cost is a somewhat worse median/drawdown profile in exchange for more
+independent windows with very large positive scores.
 
-## Causal feature construction
+## Exact market mirror
 
-The bot keeps only closes that have already arrived in the input stream. It
-never uses a same-step candle before that asset's line has been read.
+`src/ledger.ts` reproduces the harness semantics in integer units:
 
-For each asset:
+- buy spend is `floor(equity × pct / 100)`;
+- a buy fills at the asset's next open, paying the 0.3% fee before converting
+  pBTC into asset quantity;
+- a sell's quantity is derived from total equity at the latest close, capped to
+  the whole position, then fills at the next open;
+- only one order is ever pending, so pending exposure is trivially consistent;
+- a decision on the final step is suppressed because it cannot fill;
+- weighted cost is reduced proportionally on partial exits;
+- force liquidation is not simulated as a decision, because the harness performs
+  it after the input ends.
 
-- `fast` is the return over 8 closes (two hours);
-- `medium` is the return over 24 closes (six hours);
-- `start` is the return since the first observed close;
-- raw trend is `0.45 fast + 0.35 medium + 0.20 start`;
-- relative trend is the asset trend minus the three-asset mean trend;
-- volatility is the mean absolute close-to-close move over 32 closes;
-- quality is a 32-close efficiency ratio: signed net travel divided by total
-  absolute travel.
+This mirror is used to reject unaffordable or empty orders before they are
+emitted. Signal ratios use deterministic floating-point arithmetic, but no fee,
+quantity, spend, equity value or order cap is rounded through a float.
 
-The selection score is
+## Features and breadth
 
-```text
-score = trend + 0.35 × relative - 0.35 × volatility + 0.20 × quality × 0.01
-```
+For each asset the causal close history produces:
 
-The volatility and quality terms are small compared with raw momentum. They
-exist to prefer a clean leader over a chaotic series whose large measured move
-is mostly two-sided noise.
+- fast return: 8 closes;
+- medium return: 24 closes;
+- slow return: 64 closes;
+- since-start return from the first close of the replay;
+- blended trend `0.45×fast + 0.35×medium + 0.20×start`;
+- relative strength: blended trend minus the three-asset mean trend;
+- volatility: mean absolute one-step move over up to 32 closes;
+- quality: net travel divided by total travel over up to 32 closes;
+- score: `trend + 0.30×relative − 0.30×volatility + 0.002×quality`;
+- close position inside the latest high/low candle range.
 
-## Breadth gate
+The market is broad when either at least two assets have positive blended trend
+and mean blended trend is at least 0.2%, or at least two assets have fast return
+above 0.3%.
 
-Broad regime state is active when either:
+## Entry logic
 
-1. at least two of ETH, SOL, and RAY have positive trend and the mean trend is
-   at least 0.2%; or
-2. at least two assets have fast returns above 0.3%.
+No genuine entry is allowed before step 12. Ordinary momentum entries may occur
+through step 250; catch-up entries are restricted to the earlier regime window
+from step 16 through step 96. Only one full investment cycle is allowed. After a complete
+exit, six steps must elapse before another entry.
 
-A synchronized move can therefore activate breadth before the slower trend
-average has caught up. Stricter “both conditions” and all-three-asset variants
-were tested and rejected: they reduced participation without improving the
-upper-tail distribution.
+### Momentum leader
 
-## Exact trading rules
+The momentum leader is the highest-score asset. Its normal admission rule is:
 
-### Regime entry
+- score above 0.7% in a broad market or 2.0% without breadth;
+- fast return above 0.1% broad or 0.2% solo;
+- fast return no more than 1.4% (a climax-entry filter);
+- medium return above −0.2%;
+- since-start return above −0.2% broad or +0.4% solo.
 
-Entries are considered from observed step 8 through step 250. The bot selects
-the highest-scoring asset and enters only when that asset's own setup is valid:
+A broad ordinary momentum entry is 30%. A particularly strong score — 2.0%
+broad or 3.2% solo — uses 80%. If the leader's score is at least 2.5%, it is
+treated as a momentum override and selected before the catch-up sleeve.
 
-- broad regime active: score above **0.7%**, fast above **0.1%**, and
-  since-start above **-0.2%**;
-- solo regime: score above **2.0%**, fast above **0.2%**, and since-start
-  above **0.4%**;
-- in both cases medium must be above **-0.2%**;
-- the setup must have been observed at least once, the bot must still have its
-  single cycle available, and the post-exit cooldown must have elapsed.
+### Cross-sectional catch-up
 
-An ordinary qualifying entry buys **20%** of total holdings. A rare strong
-impulse buys **80%**: the strong score threshold is 2.0% in a broad regime and
-3.2% in a solo regime. This asymmetry is intentional. The 20% scout keeps fee
-and drawdown damage small when the impulse fails; the 80% ticket preserves
-convexity when the evidence is exceptional.
+The catch-up candidate is the asset with the weakest since-start return. It is
+considered only when the market is broad and the spread between strongest and
+weakest since-start returns is at least 0.6%. The laggard itself must show
+stabilization rather than continued collapse:
 
-The exact ledger caps the emitted percent at what current BTC cash can fund.
-If even the protocol minimum 20% cannot be funded, the bot emits `hold` rather
-than an impossible order.
+- blended trend positive;
+- fast return at least 0.05% and no more than 1.4%;
+- medium return at least −0.3%;
+- since-start return at least −1.0%;
+- latest close at least 32% of the way through its candle range.
 
-### Stabilized-dip admission
+The normal catch-up tranche is 40%. If the cross-sectional spread is at least
+1.2%, the tranche is 60%. This is not a reversion-at-any-price rule: the broad
+tape must already be moving, and the laggard must have started to turn.
 
-A separate strict branch handles deep flushes that rebound before they satisfy
-trend entry. If an asset is down at least **6.0%** over 64 closes, its fast
-return has recovered to at least **0.3%**, and its medium return is no worse
-than **-0.5%**, the bot buys **60%**. This branch is rare and secondary; a
-valid regime entry takes priority.
+### Stabilized deep dip
 
-The dip branch is not a loose buy-the-dip rule. Research showed that shallow or
-still-falling dips were fee traps. The deep-drop plus stabilization combination
-was retained because removing the branch reduced rolling-window performance.
+A separate strict branch can buy 60% when an asset is at least 6% below its
+64-close reference, its fast return is at least +0.3%, and its medium return is
+at least −0.5%. It uses the same early entry window ending at step 96. This
+branch is intentionally rare; it did not fire in the verified practice replay.
 
-### Confirmation pyramid
+## Position management
 
-A position may contain at most three tranches total: the initial ticket plus
-two adds. Each add is **30%** of total holdings and requires all of:
+A position can pyramid to at most three tranches. An add buys 30% of total
+holdings, subject to exact cash affordability, only when all of the following
+hold:
 
-- at least six observed steps since the previous tranche;
-- the entry setup still active;
-- broad regime still active;
-- position score at least **1.8%**;
-- position gain since weighted gross entry cost at least **0.2%**;
-- still inside the entry window.
+- step no later than 250;
+- at least six steps since the prior tranche;
+- the broad regime remains active;
+- the asset still passes either the momentum or catch-up setup;
+- score is at least 1.8% or blended trend at least 0.6%;
+- the position is at least 0.2% above weighted cost.
 
-The six-step spacing was a late v4 revision. It slightly reduced fee intensity
-and median drawdown while preserving the same upper-tail maximum in the rolling
-scan. Requiring breadth for adds prevented the bot from pyramiding into a
-single asset after the complex-wide impulse had already disappeared.
+When a position represents at least 35% of equity, the bot takes two optional
+scale-outs: 20% of total holdings once after +2.5% weighted gain and another
+20% once after +5.5%. These are score-protection trims, not continuous profit
+harvesting.
 
-### Risk exits
+Full exits are caused by any of:
 
-The preferred exit is the competition's final liquidation, because active sells
-cost fees and rotation generally lost more than it gained. There are three
-active protections:
+- hard stop: −2.0% for ETH/SOL or −3.2% for RAY versus weighted cost;
+- trailing stop: after at least +1.8% peak gain, a retreat of 4.5% for ETH/SOL
+  or 5.0% for RAY;
+- endgame trailing exit: after step 260, a 1.5% retreat from the position peak;
+- small-gain trend break: gain no more than +2.0%, retreat at least 3.0%, fast
+  return no more than −0.15%, and medium return non-positive.
 
-- **hard stop:** sell all at a 2.0% loss for ETH/SOL or 3.2% for RAY;
-- **trailing reversal:** after a 1.8% gain from weighted cost, sell all if the
-  close retreats 5.0% from the post-entry peak;
-- **endgame trailing stop:** after step 260, sell all if price retreats 1.5%
-  from the post-entry peak.
+The trend-break gate is deliberately conditional on small gains. It cuts weak
+catch-up entries that have rolled over, but does not strangle a large winner
+during ordinary high-beta noise.
 
-The endgame stop exists because the score multiplier remembers the worst equity
-point even if the market later recovers. Earlier weak-momentum exits and tight
-ordinary trailing stops were tested but rejected: they did not improve the
-combined mean, drawdown, and upper-tail profile that matters for a top-three
-payout.
+## Mandatory-fill fallback
 
-After a full real exit the bot does not re-enter. This one-cycle rule avoids a
-fee-paying sequence of whipsaws after a failed regime read.
+If no order has filled by steps 282–286, the bot buys 20% of the historically
+calmest asset (or the current asset on the final fallback step) and closes that
+insurance position as soon as protocol timing permits. This is a fee-costly
+fallback, but much cheaper than being ranked below every trading entry. It did
+not trigger in the verified practice replay.
 
-### Eligibility insurance
+## Evidence
 
-If no genuine order has filled, the bot uses a late 20% fallback between steps
-282 and 286, choosing the calmest asset when its line is available. If it fills
-early enough, the bot closes it at the next opportunity; if it fills only on
-the final open, the end-of-run liquidation closes it. This branch is insurance
-against the no-filled-trade eligibility bar, not a profit center. In a flat
-synthetic practice input the final bot emitted exactly one 20% buy and one
-100% sell while still producing 864 lines and zero stderr.
+### Official practice replay, final worktree
 
-## Falsification evidence
+The final worktree was graded through the kit's Docker sandbox with
+`grade-local --worktree`:
 
-The practice window is a single favorable sample. The research harness therefore
-also used a development-only aligned BTC/ETH/SOL/RAY extract outside the
-repository and replayed cold-start 288-step windows. External candles are only
-research evidence; the deliverable bot reads nothing external.
+- score: **1,032,121,541,133 pBTC**;
+- final BTC: **1,043,499,300,790 pBTC**;
+- worst drawdown: **10,903 millionths = 1.0903%**;
+- counted fills: **6**, all ETH;
+- rejected decisions: **0 of 864**;
+- fees: **5,567,561,444 pBTC**;
+- two executions reproduced the action log, and the independent L1 regrade was
+  byte-for-byte identical;
+- action log SHA-256: `098c218bae160ecf120b3409559abe49cd7dffed27c449ae5d6fa750996d2638`.
 
-Final v4 (`v4_final_gap6`) over **148 overlapping windows**, stride 96:
+Practice fills were buys at steps 15, 233 and 240, then sells at steps 246, 264
+and 278 (each decided one step earlier). The first two sells are the score-
+protection scale-outs; the last is the endgame trailing exit.
 
-- mean score **0.9826**, median **0.9859**;
-- p10 **0.9353**, p90 **0.9995**, p97 **1.0971**, maximum **1.2020**;
-- 14 positive-score windows, 7 above 1.05, 5 above 1.10;
-- median drawdown **0.92%**, median two counted trades, zero rejected decisions;
-- mean fees about 0.0030 BTC.
+For comparison, the preserved v4 artifact was previously graded at
+**1,027,404,692,913 pBTC** with a 1.6412% worst drawdown and four fills. v5 is
+therefore better on the actual practice replay on both score and drawdown.
 
-On **50 non-overlapping windows**, stride 288:
+### External rolling-window falsification
 
-- mean **0.9795**, median **0.9860**, p10 **0.9360**;
-- p97 **1.0492**, maximum **1.0903**;
-- median drawdown **0.94%**, median two trades, zero rejected decisions.
+The external research tape is a public Binance BTC-quote proxy, not the exact
+Solana pool recording. It is used only for falsification, never as final-market
+truth. The exact Node entrypoint was run independently against rolling 288-step
+windows through 2026-12-08.
 
-On the most recent 40 overlapping research windows:
+Across 50 non-overlapping windows:
 
-- mean **0.9818**, median **0.9859**;
-- maximum **1.1018**, median drawdown **0.97%**.
+- v5 mean score **0.9892**, median **0.9854**, p10 **0.9530**, p90 **0.9991**,
+  maximum **1.2603**;
+- five positive-score windows, two above 1.05 and two above 1.10;
+- median final BTC **0.9946**, median drawdown **1.48%**, median three trades,
+  zero rejected decisions;
+- exact v4 comparison on the same windows: mean **0.9840**, median **0.9889**,
+  maximum **1.1857**, three positive windows and only one above 1.05/1.10.
 
-Important negative results:
+Across 148 overlapping stride-96 windows, v5 had mean **0.9825**, median
+**0.9813**, p10 **0.9516**, p90 **0.9981**, maximum **1.2603**, three windows
+above 1.10, median drawdown **1.46%**, and zero rejections. Overlapping windows are not independent, so the
+non-overlapping comparison is the more important evidence.
 
-- rotation degraded both practice score and rolling behavior; the final bot
-  does not rotate;
-- strict all-three breadth or requiring both trend-breadth and synchronization
-  reduced the upper tail;
-- 60%/80% ordinary initial sizing increased drawdown and reduced mean score;
-  20%/80% asymmetric sizing was more robust;
-- removing hard stops raised the maximum slightly but worsened mean score and
-  materially increased median drawdown;
-- removing the trailing reversal reduced mean score to about 0.963 in the
-  comparable scan;
-- a looser 1.2% add threshold increased fees and drawdown; a stricter 2.5%
-  threshold slightly improved mean but cut the prize-relevant p97/maximum tail,
-  so the middle 1.8% threshold was retained;
-- static fixed-asset exposure was inferior even when the oracle-best asset was
-  chosen after the fact, reinforcing that timing rather than permanent alt
-  exposure is the edge being tested.
+This is the intended tournament trade. v5 gives up some median comfort and some
+drawdown smoothness relative to v4, but produces more independent large positive
+outcomes while keeping the catastrophic-loss rate controlled. In a top-three-
+only field, that convexity is worth more than a slightly better median loss.
 
-These are research estimates, not a claim of positive expectation in every
-regime. Most historical three-day windows in the extract were alt-negative.
-The bot is intentionally selective: flat or modestly negative in many windows,
-but positioned to participate in rare broad continuation windows with shallow
-drawdown.
+### Negative results that shaped the final rules
 
-## Verified practice replay
+- Requiring the laggard itself to pass a full momentum threshold made practice
+  performance approximately 0.9964: confirmation arrived only after the move.
+  The final rule requires stabilization, not complete momentum confirmation.
+- A fixed 3% trailing stop cut the practice score to approximately 0.9548 in
+  the catch-up prototype by exiting before the larger continuation. The final
+  trend break therefore requires both price retreat and negative fast/medium
+  trend, and it is disabled once the position has more than a small gain.
+- Allowing a second investment cycle raised the overlapping maximum to about
+  1.3136 but reduced mean to 0.9718, p10 to 0.9239 and raised median drawdown
+  to 2.37%. The extra churn was not worth it.
+- Multi-asset basket prototypes diversified entries but capped upside around
+  the low 1.1s and introduced a rejected-order edge case. The final design
+  keeps one concentrated idea at a time.
+- Very early catch-up admission was fragile: delaying only that sleeve to step
+  16 removed a cluster of weak first-hour RAY entries, while leaving the
+  step-12 momentum branch available for genuine early leadership.
+- A 1.4% fast-return ceiling was retained because it improved rolling p10 and
+  mean relative to looser climax admission in the falsification scans.
 
-The final exact `main.ts` was run through the official kit in Docker using the
-uncommitted worktree:
+## Runtime properties
 
-- score **1,027,404,692,913 pBTC**;
-- final BTC **1,044,548,665,759 pBTC**;
-- worst drawdown **16,412 millionths** = **1.6412%**;
-- **4 counted trades**, all ETH;
-- **0 of 864 decisions rejected**;
-- fees **4,955,101,304 pBTC**;
-- action log `63554d74346390f0c6077c9924828f692f20902462f3beed6c2334ba137d14a8`;
-- kit L1 regrade **reproduced byte for byte**.
-
-The exact practice fills were:
-
-1. decision at step 14, fill at step 15: ETH buy 20%;
-2. decision at step 230, fill at step 231: ETH add about 30%;
-3. decision at step 237, fill at step 238: ETH add about 30%;
-4. decision at step 277, fill at step 278: ETH sell 100% under the endgame
-   trailing rule.
-
-Independent exact replay matched those figures: score **1.027405**, final
-**1.044549 BTC**, worst drawdown **1.64%**, four counted trades, zero rejected
-decisions, and exactly 864 output lines.
-
-For comparison on this unusually favorable practice window, the prior v3
-artifact scored about 1.0361 and an earlier looser v4 prototype scored about
-1.0501. v4 final intentionally gives up some practice-window score because the
-rolling and non-overlapping evidence favored lower drawdown and fewer weak
-adds. The practice window is evidence of protocol correctness and regime
-participation, not the optimization target.
-
-## Protocol and determinism verification
-
-Direct pinned Node 22 execution of the final file:
-
-- runtime about **0.26 seconds** for all 864 practice lines;
-- peak RSS about **83 MB**;
-- exit status 0;
-- exactly **864** output lines;
-- zero bot stderr bytes;
-- repeated output SHA-256
-  `378df2ccdcff19bdacf77f2f4185643c583ac3960a1b7e1a2648b64cbf424781`.
-
-Output is only `{"action":"hold"}`, `{"action":"buy","pct":N}`, or
-`{"action":"sell","pct":N}` with integer `N` in the allowed 20..100 range.
-Malformed input receives `hold`, preserving one-output-per-input lockstep.
-Pending fills are resolved only at the causally correct next candle open; if
-that candle is missing, the order is abandoned rather than filled
-impossibly. Decisions are pure functions of prior input and deterministic local
-state.
+The bot processes the 864-line practice input in well under one second on the
+pinned Node 22 runtime, emits no stderr, uses no data beyond stdin, and exits
+cleanly at EOF. Repeated invocations are byte-identical because there is no
+clock, randomness, network, cache, filesystem input or environment-dependent
+branch.
